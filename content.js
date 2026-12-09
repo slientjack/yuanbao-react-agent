@@ -22,7 +22,10 @@
     /* v1.5 流式输出：动作稳定确认 / 散文稳定 / 半截 JSON 长兜底 */
     streamConfirmMs: 700,
     rawPlainMs: 3500,
-    rawStreamMs: 12000
+    rawStreamMs: 12000,
+    /* v1.7 全局流式活跃窗口：页面任何候选文本在此窗口内变化过，
+       就认为元宝仍在输出，所有 raw 兜底定时器顺延，绝不在输出中途上报 */
+    streamActiveMs: 4000
   };
   try {
     chrome.storage.local.get('yfaConfig').then(function (r) {
@@ -45,6 +48,19 @@
   var roundSeq = 0;            // 每轮发送 +1：允许连续两轮输出相同动作
   var lastActionAt = 0;        // 捕获动作后抑制尾巴噪声
   var rawEmittedAt = 0;        // 多节点 raw 合并成一条
+  var lastReplyText = '';      // 最后一次进入解析流程的回复原文（供「继续运行」重新解析）
+  var lastContentChangeAt = 0; // 任意候选文本最后一次变化的时间（流式活跃的全局信号）
+  /* 旧内容防重放：文本哈希 -> 首次出现时的轮次号。
+     框架重渲染会把历史消息重建为新 Element（seen 里没有），若不拦截，
+     旧回复会被当成新回复重新解析——旧 JSON 拿当前轮次号生成新去重 key
+     被重复执行（write_file 会把旧内容盖回文件），旧散文则触发纠错打断。 */
+  var knownTexts = new Map();
+  var allowStale = false;      // 「重新扫描」临时放行旧文本找回漏网回复，下一轮发送时关闭
+  /* 已执行过的动作集合（action|input 哈希，跨轮持久）。
+     「旧轮次号 + 动作已执行过」才能判定为历史回复重放——
+     半自动模式下用户手动补发的消息没有轮次标注，模型可能抄到旧序号，
+     但只要动作本身没执行过就必须放行，避免误杀真正的新动作。 */
+  var executedActs = new Set();
 
   /* 元宝当前发送键：<div id="yuanbao-send-btn" aria-label="发送"
      class="SendButton_sendButton__xxx SendButton_disabled__xxx SendButton_sendNot__xxx">
@@ -402,12 +418,18 @@
     }
     /* 每次发送都开启新一轮：轮次号进 actionKey，模型连续两轮输出
        完全相同的动作也不会被误判成重复执行。
+       emittedActions 不再按轮清空：key 里已含轮次号，保留它才能拦住
+       「重渲染 / 重新扫描」把历史动作拿到新一轮重复执行。
        保留 seen（历史节点靠 lastText 去重，不会被重放）。 */
     roundSeq++;
-    emittedActions.clear();
+    allowStale = false;   // 新一轮开始，旧内容防重放恢复生效
     lastActionAt = 0;
     rawEmittedAt = 0;
     watchFrom = Date.now();
+
+    /* 轮次标注：让模型在 JSON 的 round 字段回抄本轮序号，
+       插件据此识别最新回复；重渲染的历史回复带旧序号会被直接跳过 */
+    text = text + '\n\n' + P.roundTag(roundSeq);
 
     var detail = ['输入框：' + describe(input)];
     setInputText(input, text);
@@ -525,10 +547,58 @@
       P.hashText(JSON.stringify(json.action_input || {}));
   }
 
+  /* ---------- 旧内容防重放 ---------- */
+  function isStaleText(text) {
+    var kn = knownTexts.get(P.hashText(text));
+    return !!(kn && kn.round < roundSeq && !allowStale);
+  }
+  /* 模型按系统提示在 JSON 的 round 字段回抄本轮序号。
+     旧轮次号 + 该动作确实执行过 → 历史回复重放，跳过。 */
+  function isReplayedAction(parsed) {
+    if (!parsed || parsed.round === undefined || allowStale) return false;
+    var vr = Number(parsed.round);
+    if (isNaN(vr) || vr < 1 || vr >= roundSeq) return false;
+    return executedActs.has(String(parsed.action) + '|' +
+      P.hashText(JSON.stringify(parsed.action_input || {})));
+  }
+  function markActionExecuted(parsed) {
+    executedActs.add(String(parsed.action) + '|' +
+      P.hashText(JSON.stringify(parsed.action_input || {})));
+    if (executedActs.size > 3000) executedActs.clear();
+  }
+  function rememberText(text) {
+    if (!text || text.indexOf(MARK) >= 0) return;
+    var h = P.hashText(text);
+    if (!knownTexts.has(h)) knownTexts.set(h, { round: roundSeq, at: Date.now() });
+    if (knownTexts.size > 20000) {
+      var it = knownTexts.keys();
+      for (var i = 0; i < 10000; i++) knownTexts.delete(it.next().value);
+    }
+  }
+  /* 追加式节点的「本轮新内容」：节点从更早轮次存活至今、且新文本只是在
+     旧文本尾部追加时，只有后缀才是本轮回复。非追加场景返回全文。 */
+  function freshPart(st, text) {
+    if (st.prevText && st.firstRound < roundSeq &&
+        text.length > st.prevText.length &&
+        text.lastIndexOf(st.prevText, 0) === 0) {
+      return text.slice(st.prevText.length);
+    }
+    return text;
+  }
+
   function emitAction(parsed, text) {
+    if (isStaleText(text)) {
+      debug('✗ 旧轮次的回复文本，跳过（防止重放历史动作）');
+      return false;
+    }
+    if (isReplayedAction(parsed)) {
+      debug('✗ 动作带旧轮次号 ' + parsed.round + ' 且已执行过：历史回复重放，跳过');
+      return false;
+    }
     var key = actionKey(parsed);
     if (emittedActions.has(key)) return false;
     emittedActions.add(key);
+    markActionExecuted(parsed);
     lastActionAt = Date.now();
     debug('✓ 捕获动作 ' + key + ' · 来源文本 ' + text.length + ' 字');
     relay({ kind: 'reply', text: text, json: parsed, at: Date.now() });
@@ -536,6 +606,7 @@
   }
 
   function emitRaw(text) {
+    if (isStaleText(text)) return;
     /* 动作刚捕获：后续流式尾巴 / 祖先容器的拼接文本都是噪声，一律不报。
        否则「散文」会被当成新回复，控制器发纠错把元宝带偏。 */
     if (Date.now() - lastActionAt < 8000) return;
@@ -556,17 +627,54 @@
      inspect 同一批节点，若每次都重置 timer，稳定定时器会被活活饿死。 */
   function noteNode(el, text, parsed, v) {
     var st = seen.get(el) || {
-      timer: null, settleTimer: null, lastText: null, done: false
+      timer: null, settleTimer: null, lastText: null, done: false,
+      firstRound: roundSeq, prevText: null, extends: 0
     };
     if (st.lastText === text) return;      // 文本未变：让已有 timer 自然到期
+    /* 旧内容防重放：更早轮次出现过的文本再次出现（节点被框架重渲染成
+       新 Element），绝不能当成本轮新回复重新解析。 */
+    if (isStaleText(text)) {
+      st.lastText = text;
+      seen.set(el, st);
+      return;
+    }
+    var prevText = st.lastText;
+    rememberText(text);
+    st.prevText = prevText;
     st.lastText = text;
     seen.set(el, st);
+    if (text && text.indexOf(MARK) < 0) lastReplyText = text;
+    /* 全局活跃信号：任何候选文本变化都说明页面正在更新（大概率是流式输出中），
+       所有节点的 raw 兜底定时器据此顺延，见 rawTick 里的活跃保护 */
+    lastContentChangeAt = Date.now();
     if (st.done) return;                  // 该节点已产出动作，尾巴不再处理
 
     if (st.timer) { clearTimeout(st.timer); st.timer = null; }
     if (st.settleTimer) { clearTimeout(st.settleTimer); st.settleTimer = null; }
 
+    /* 跨轮追加的容器：整体文本的「最后一个完整 JSON」在流式稳定间隙里
+       往往是上一轮的动作。这种节点只把本轮新增的后缀当成本轮回复来解析。 */
+    var base = freshPart(st, text);
+    if (base !== text) {
+      var sObj = P.extractJson(base);
+      var sVal = sObj ? P.validateAction(sObj) : null;
+      if (sVal && sVal.ok) {
+        parsed = sObj; v = sVal;          // 后缀里的完整动作才是本轮的
+      } else {
+        /* 后缀是半截 JSON 或纯文本：这一刻绝不上报动作——整体文本
+           解析出的「最后一个动作」只会是上一轮的旧动作 */
+        parsed = null; v = { ok: false };
+      }
+    }
+
     var hasAction = !!(v && v.ok);
+
+    /* 序号防重放：带旧轮次号且动作已执行过的回复是历史消息（重渲染/重放）。
+       整体跳过，也不走 raw 兜底（那会把它当散文触发纠错打断输出）。 */
+    if (hasAction && isReplayedAction(parsed)) {
+      debug('✗ 回复带旧轮次号 ' + parsed.round + ' 且动作已执行过：历史回复，跳过');
+      return;
+    }
     var looksJson = text.indexOf('{') >= 0 || text.indexOf('"action"') >= 0 ||
                     text.indexOf('```') >= 0 || text.indexOf('“action”') >= 0;
 
@@ -586,6 +694,9 @@
       st.settleTimer = setTimeout(function () {
         st.settleTimer = null;
         if (st.done || st.lastText !== snap) return;
+        /* 注意：绝不能因为 el.isConnected === false 就丢弃——
+           元宝流式结束后常把占位节点替换成最终渲染节点，此刻完整 JSON
+           可能只存在于这个已断开的旧节点上，它是唯一的上报证据。 */
         st.done = true;
         emitAction(obj, snap);
       }, CFG.streamConfirmMs || 700);
@@ -600,7 +711,8 @@
       st.settleTimer = setTimeout(function () {
         st.settleTimer = null;
         if (st.done || st.lastText !== snapC) return;
-        var salv = P.extractJsonSalvage(snapC);
+        /* 只在「本轮新内容」里做转义抢救，避免把上一轮的动作抢救出来重放 */
+        var salv = P.extractJsonSalvage(freshPart(st, snapC));
         var sv = salv ? P.validateAction(salv) : { ok: false };
         if (sv.ok) {
           st.done = true;
@@ -619,12 +731,25 @@
     var delay = looksJson ? (CFG.rawStreamMs || 12000)
                           : (CFG.rawPlainMs || 2800);
     var snap2 = text;
-    st.timer = setTimeout(function () {
+    var activeMs = CFG.streamActiveMs || 4000;
+    function rawTick() {
       st.timer = null;
-      if (st.lastText !== snap2) return;
+      if (st.lastText !== snap2) return;    // 文本又变了：交给最新状态的计时器
       if (snap2.indexOf(MARK) >= 0) return;
-      /* 末尾追加了文字 / 围栏导致没匹配到 "}} 时，这里再抢救一次 */
-      var salv = P.extractJsonSalvage(snap2);
+      /* 全局流式活跃保护：页面上任何候选文本最近还在变化，说明元宝大概率
+         仍在输出（本节点可能只是先定格的 UI 文本/旧快照）。此时顺延，
+         绝不在输出中途上报「非 JSON 回复」。最多顺延 200 次（约 13 分钟）。
+         注意：不做 isConnected 检查——框架替换节点后，旧节点可能是
+         唯一还带着完整 JSON 的载体，丢弃它动作就永远丢了。 */
+      if (Date.now() - lastContentChangeAt < activeMs &&
+          (st.extends = (st.extends || 0) + 1) <= 200) {
+        st.timer = setTimeout(rawTick, activeMs);
+        return;
+      }
+      /* 末尾追加了文字 / 围栏导致没匹配到 "}} 时，这里再抢救一次。
+         同样只搜「本轮新内容」，绝不把上一轮的动作抢救出来重放 */
+      var base2 = freshPart(st, snap2);
+      var salv = P.extractJsonSalvage(base2);
       var sv = salv ? P.validateAction(salv) : { ok: false };
       if (sv.ok) {
         st.done = true;
@@ -632,8 +757,9 @@
         emitAction(salv, snap2);
         return;
       }
-      emitRaw(snap2);
-    }, delay);
+      emitRaw(base2);
+    }
+    st.timer = setTimeout(rawTick, delay);
   }
 
   function inspect(el) {
@@ -659,6 +785,10 @@
        不是 ReAct 动作，不必当成「未遵循协议」去触发纠错。 */
     if (hc && text.indexOf('{') < 0) return;
     if (text.indexOf(MARK) >= 0) return;          // 插件自己发的消息
+    /* UI 噪音（深度思考徽章、复制/重新生成按钮等）不是模型回复，
+       绝不能进入状态机——它们先定格，3.5s 散文兜底会把正在流式
+       输出的回复当成「非 JSON 回复」上报，纠错提示插队打断输出。 */
+    if (!hc && P.isUiNoise(text)) return;
     if (isUserBubble(el, text)) return;
     if (!isVisible(el)) return;
 
@@ -787,6 +917,8 @@
     lastFailedText = '';
     lastActionAt = 0;
     rawEmittedAt = 0;
+    lastReplyText = '';
+    lastContentChangeAt = 0;
     seen = new WeakMap();
     watchFrom = Date.now();
     var list = collectCandidates();
@@ -799,10 +931,20 @@
       /* done 保持 false：有些 UI 会复用同一个 div 渲染下一条消息，
          届时文本会变，必须允许重新进入状态机。历史节点靠 lastText 去重。 */
       seen.set(list[i], {
-        timer: null, settleTimer: null, lastText: t, done: false, primed: true
+        timer: null, settleTimer: null, lastText: t, done: false, primed: true,
+        firstRound: roundSeq, prevText: null, extends: 0
       });
     }
-    debug('prime 完成：已屏蔽 ' + list.length + ' 个历史候选节点（含高亮容器）');
+    /* 把页面上当前所有文本登记进 knownTexts：任务运行期间框架重渲染 /
+       虚拟列表重挂载让历史消息以新 Element 出现时，一律按旧内容跳过。 */
+    var all = document.querySelectorAll('body *');
+    var from = all.length > 5000 ? all.length - 5000 : 0;
+    for (var j = all.length - 1; j >= from; j--) {
+      var tt = (all[j].textContent || '').trim();
+      if (tt.length >= 2 && tt.length <= 60000) rememberText(tt);
+    }
+    debug('prime 完成：已屏蔽 ' + list.length + ' 个历史候选节点、' +
+      knownTexts.size + ' 条历史文本（含高亮容器）');
   }
 
   attachRoot(document.body);
@@ -943,20 +1085,36 @@
           sendResponse({ ok: true });
           break;
         case 'YFA_RESCAN':
-          /* 保留 emittedActions：重新扫描绝不能重放已经执行过的文件写入。
-             只清 raw 与节点状态，让漏掉的回复有机会重新进入状态机。 */
-          emittedRaw.clear();
+          /* 保留 emittedActions 与 emittedRaw：重新扫描绝不能重放已经执行过
+             的动作，也不能把已上报过的散文再报一遍。只重置节点状态。
+             allowStale 临时放行旧文本重新进入状态机，找回漏掉的回复——
+             已执行过的动作会被保留的 emittedActions key 挡住。 */
           seen = new WeakMap();
           rawEmittedAt = 0;
+          allowStale = true;
           scheduleScan();
-          debug('已重新全量扫描（保留动作去重，不会重放写操作）');
+          debug('已重新全量扫描（临时放行旧文本，动作去重保留，不会重放写操作）');
           sendResponse({ ok: true });
           break;
+        /* 「继续运行」用：取回代理记录的最后一条回复原文，供面板重新解析 */
+        case 'YFA_LAST_REPLY':
+          sendResponse({ ok: true, text: lastReplyText });
+          break;
+        /* 「继续运行」重新解析出动作后登记到这里：content 稍后若自己捕获到
+           同一条回复，会被 emittedActions 去重，避免同一动作被执行两次 */
+        case 'YFA_MARK_ACTION': {
+          var mk = actionKey(msg.json || {});
+          emittedActions.add(mk);
+          if (msg.json) markActionExecuted(msg.json);
+          debug('继续运行已登记动作 ' + mk + '（防止后续重复执行）');
+          sendResponse({ ok: true });
+          break;
+        }
         /* 半自动模式：用户在元宝页面手动点发送前，插件可先重置轮次，
            保证流式状态机以干净状态迎接这一轮回复。 */
         case 'YFA_ROUND_START':
           roundSeq++;
-          emittedActions.clear();
+          allowStale = false;   // 新一轮开始，旧内容防重放恢复生效
           lastActionAt = 0;
           rawEmittedAt = 0;
           watchFrom = Date.now();

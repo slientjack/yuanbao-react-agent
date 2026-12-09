@@ -37,6 +37,8 @@
       <div class="row">
         <button id="start" class="primary">开始运行</button>
         <button id="stop" class="danger" disabled>停止</button>
+        <button id="resume" class="ghost" disabled
+                title="重新解析元宝返回的最后一条回复：解析成功则执行动作，仍失败则发纠错提示">继续运行</button>
         <span class="spacer"></span>
         <span class="badge" id="stepBadge">步数 0</span>
       </div>
@@ -91,7 +93,7 @@
       <label class="check"><input id="useEnter" type="checkbox" checked> 允许 Enter 键兜底发送</label>
       <label class="check"><input id="cdpEnabled" type="checkbox" checked> 允许可信输入兜底（自动发送失败时启用；浏览器顶部会短暂出现调试提示条）</label>
       <label class="check"><input id="ctrlEnter" type="checkbox"> 该站点用 Ctrl+Enter 发送（回车只换行）</label>
-      <label class="check"><input id="confirmWrite" type="checkbox" checked> 每次写入前要求我确认</label>
+      <label class="check"><input id="autoWrite" type="checkbox"> 自动写入（write_file 不再弹确认直接落盘；写入前仍自动备份为 .yfa.bak）</label>
       <label class="check"><input id="backup" type="checkbox" checked> 写入前自动备份为 .yfa.bak</label>
       <label class="check"><input id="appendReminder" type="checkbox" checked> Observation 后附协议提醒</label>
       <label class="check"><input id="debug" type="checkbox" checked> 输出调试日志（排错时很有用）</label>

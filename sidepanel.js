@@ -14,7 +14,7 @@
     },
     maxSteps: 20,
     maxReadKB: 512,
-    confirmWrite: true,
+    autoWrite: false,   /* 勾选后 write_file 不弹确认直接写入（仍自动备份） */
     backup: true,
     appendReminder: true,
     cdpEnabled: true,
@@ -27,6 +27,11 @@
     busy: false,
     step: 0,
     invalid: 0,
+    roundCorrected: false,   /* 本轮是否已发过纠错：同一轮的多条 raw 只纠错/计数一次 */
+    replyQueue: [],          /* busy 期间到达的合法动作，执行完再处理，避免被永久丢弃 */
+    started: false,          /* 是否已启动过任务（决定「继续运行」按钮是否可用） */
+    lastReply: null,         /* 最后一条回复载荷（含原文与解析结果），供「继续运行」重新解析 */
+    lastObs: null,           /* 最后一次动作的 Observation 文本，供补发 */
     tabId: null,
     cfg: null,
     pending: null,
@@ -60,13 +65,16 @@
     dot.className = 'dot' + (S.running ? (S.busy ? ' busy' : ' on') : '');
     $('start').disabled = S.running;
     $('stop').disabled = !S.running;
+    $('resume').disabled = S.running || !S.started;
     $('stepBadge').textContent = '步数 ' + S.step;
     $('dirHint').textContent = FS.root
       ? '已授权目录：' + FS.name + '（重开面板后如提示权限失效，点「恢复授权」）'
       : '未授权。插件只能访问你主动选择的目录，路径被限制在该目录内。';
     $('runHint').textContent = S.running
       ? '运行中：保持本面板打开。若自动发送未生效，直接去元宝页面手动点发送，插件会自动接管后续循环。'
-      : '首次运行会自动打开并连接网页版元宝，请先确保已登录。';
+      : (S.started
+        ? '循环已停止。点「继续运行」会重新解析元宝返回的最后一条回复并接着执行，无需重新下发任务。'
+        : '首次运行会自动打开并连接网页版元宝，请先确保已登录。');
   }
 
   async function send(msg) {
@@ -112,6 +120,8 @@
     /* 先开新一轮：即使自动发送失败、用户手动点发送，
        流式状态机也以干净状态迎接这一轮回复。失败不影响主流程。 */
     try { await toTab({ type: 'YFA_ROUND_START' }); } catch (e) {}
+    /* 每条发出的消息开启一轮：本轮的多条非 JSON 上报只纠错/计数一次 */
+    S.roundCorrected = false;
     var r;
     try {
       r = await toTab({ type: 'YFA_SEND', text: text });
@@ -152,7 +162,7 @@
       },
       maxSteps: clampInt($('maxSteps').value, 1, 100, 20),
       maxReadKB: clampInt($('maxReadKB').value, 16, 2048, 512),
-      confirmWrite: $('confirmWrite').checked,
+      autoWrite: $('autoWrite').checked,
       backup: $('backup').checked,
       appendReminder: $('appendReminder').checked,
       cdpEnabled: $('cdpEnabled').checked,
@@ -169,7 +179,7 @@
     $('debug').checked = c.dom.debug !== false;
     $('maxSteps').value = c.maxSteps;
     $('maxReadKB').value = c.maxReadKB;
-    $('confirmWrite').checked = c.confirmWrite !== false;
+    $('autoWrite').checked = c.autoWrite === true;
     $('backup').checked = c.backup !== false;
     $('appendReminder').checked = c.appendReminder !== false;
     $('cdpEnabled').checked = c.cdpEnabled !== false;
@@ -183,6 +193,10 @@
     if (r && r.yfaConfigFull) {
       Object.assign(c, r.yfaConfigFull);
       c.dom = Object.assign({}, DEFAULTS.dom, r.yfaConfigFull.dom || {});
+      /* 旧版本迁移：原来「取消勾选 confirmWrite」= 免确认写入 → autoWrite = true */
+      if (c.autoWrite === undefined) {
+        c.autoWrite = r.yfaConfigFull.confirmWrite === false;
+      }
     }
     S.cfg = c;
     applyConfig(c);
@@ -221,6 +235,9 @@
         return;
       }
       S.running = true; S.step = 0; S.invalid = 0; S.busy = false;
+      S.roundCorrected = false;
+      S.replyQueue.length = 0;
+      S.started = true;
       clearTimeout(S.correctionTimer); S.correctionTimer = null;
       hidePending();
       $('log').textContent = '';
@@ -246,6 +263,7 @@
   function stop(reason) {
     if (!S.running) return;
     S.running = false;
+    S.replyQueue.length = 0;
     clearTimeout(S.watchdog);
     clearTimeout(S.correctionTimer);
     S.correctionTimer = null;
@@ -259,6 +277,7 @@
   function finish(answer) {
     S.running = false;
     S.busy = false;
+    S.replyQueue.length = 0;
     clearTimeout(S.watchdog);
     clearTimeout(S.correctionTimer);
     S.correctionTimer = null;
@@ -292,6 +311,7 @@
         break;
       case 'reply':
         clearTimeout(S.watchdog);
+        S.lastReply = p;   // 记下最后一条回复，「继续运行」要重新解析它
         onReply(p).catch(function (e) {
           log('error', '处理回复出错', String(e && e.message ? e.message : e));
         });
@@ -313,29 +333,65 @@
     $('pickHint').textContent = '拾取成功：' + p.field + ' → ' + p.selector;
   }
 
+  /* 延迟确认后再发纠错，避免把正在流式输出的元宝带偏。
+     - busy（正在执行动作/等待写入确认）时重排定时器，而不是静默丢弃；
+     - 同一轮的多条非 JSON 上报只发一次纠错、只计一次数（按轮计数，不按条数）。 */
+  function armCorrection(error, text) {
+    clearTimeout(S.correctionTimer);
+    S.correctionTimer = setTimeout(async function () {
+      S.correctionTimer = null;
+      if (!S.running) return;
+      if (S.busy) { armCorrection(error, text); return; }
+      if (S.roundCorrected) {
+        /* 纠错已发过，模型道歉/重复输出是同一轮的后续噪声，不再叠加计数 */
+        log('info', '本轮已纠错过，忽略后续非 JSON 上报',
+          String(text || '').slice(0, 300));
+        return;
+      }
+      S.roundCorrected = true;
+      S.invalid++;
+      if (S.invalid > 2) {
+        /* 不自动 finish：循环保持运行，元宝随后输出的正确 JSON 仍会被捕获执行。
+           用户可点「继续运行」重新开始一轮纠错。 */
+        log('warn', '连续 3 轮未输出有效动作，已暂停自动纠错',
+          '循环保持运行：元宝若输出了正确的 JSON，插件会自动捕获并执行。\n' +
+          '若元宝已卡住，请点「继续运行」重新开始。最近回复：\n' +
+          String(text || '').slice(0, 600));
+        setState('warn', '已暂停自动纠错 — 可点「继续运行」，或等待正确 JSON');
+        return;
+      }
+      setState('warn', '确认未输出 JSON — 发送纠错提示');
+      await sendToYuanbao(P.buildCorrection(error));
+    }, 2500);
+  }
+
   async function onReply(p) {
-    if (!S.running || S.busy) return;
+    if (!S.running) return;
+    /* busy（执行动作 / 回传 Observation / 等待写入确认）期间到达的合法动作
+       排队暂存，执行完再处理——直接丢弃会导致这轮回复永久丢失，
+       且 content 侧的动作去重会让它连「重新扫描」都救不回来。 */
+    if (S.busy) {
+      if (p.json && P.validateAction(p.json).ok && S.replyQueue.length < 3) {
+        S.replyQueue.push(p);
+        log('info', '动作在执行期间到达，已排队稍后处理', p.json.action || '');
+      }
+      return;
+    }
     var v = p.json ? P.validateAction(p.json) : { ok: false, error: '未解析到 JSON' };
 
     if (!v.ok) {
+      /* 双保险：UI 噪音（深度思考徽章、复制/重新生成按钮等）不是模型回复，
+         绝不能触发纠错——否则会把正在流式输出的回复打断 */
+      if (P.isUiNoise(p.text)) {
+        log('info', '忽略疑似界面噪音（不触发纠错）', String(p.text || '').slice(0, 200));
+        return;
+      }
       /* 流式回复的半截文本可能被当成「非 JSON 回复」上报。
          不立刻插队发纠错——那会把正在输出的元宝带偏（它会道歉重来）。
          延迟 2.5s 确认；期间一旦捕获到合法动作，这次纠错自动取消。 */
-      clearTimeout(S.correctionTimer);
       log('warn', '收到疑似非 JSON 文本（等待 2.5s 确认，若已捕获动作会自动取消）',
         v.error + '\n原文：\n' + String(p.text || '').slice(0, 600));
-      S.correctionTimer = setTimeout(async function () {
-        S.correctionTimer = null;
-        if (!S.running || S.busy) return;
-        S.invalid++;
-        if (S.invalid > 2) {
-          finish('元宝连续未输出有效动作，已自动停止。最近回复：\n' +
-            String(p.text || '').slice(0, 600));
-          return;
-        }
-        setState('warn', '确认未输出 JSON — 发送纠错提示');
-        await sendToYuanbao(P.buildCorrection(v.error));
-      }, 2500);
+      armCorrection(v.error, p.text);
       return;
     }
 
@@ -343,6 +399,7 @@
     clearTimeout(S.correctionTimer);
     S.correctionTimer = null;
     S.invalid = 0;
+    p._handled = true;   // 登记进度：「继续运行」据此避免重复执行
     log('thought', 'Thought / Action',
       (p.json.thought || '') + '\n→ ' + v.action + ' ' +
       JSON.stringify(v.input).slice(0, 600));
@@ -363,15 +420,119 @@
       var observation = await execute(v.action, v.input);
       log('obs', 'Observation', String(observation).slice(0, 1800));
       setState('on', '动作完成 · 正在回传 Observation');
+      S.lastObs = String(observation);
       await sendToYuanbao(P.buildObservation(true, observation, S.cfg.appendReminder));
+      p._obsSent = true;
     } catch (e) {
       var msg = String(e && e.message ? e.message : e);
       log('error', '动作执行失败', msg);
+      S.lastObs = msg;
       await sendToYuanbao(P.buildObservation(false, msg, S.cfg.appendReminder));
+      p._obsSent = true;
     } finally {
       S.busy = false;
       updateUI();
+      drainQueue();
     }
+  }
+
+  /* busy 期间排队的动作，执行完逐个消化 */
+  function drainQueue() {
+    if (!S.running || S.busy || !S.replyQueue.length) return;
+    var p = S.replyQueue.shift();
+    log('info', '处理排队中的动作', (p.json && p.json.action) || '');
+    onReply(p);
+  }
+
+  /* 从中断处继续：重新尝试解析元宝返回的最后一条回复，不重新下发任务。
+     - 上一条已是合法动作：按执行进度接着走，绝不重复执行文件操作
+     - 未成功解析的文本：重跑「JSON 抽取 + 转义抢救」，成功则直接执行动作
+     - 仍解析失败：发纠错提示让元宝重发 */
+  async function resumeLoop() {
+    if (S.running) return;
+    if (!S.started) { log('warn', '还没有可继续的任务', '请先点「开始运行」'); return; }
+    if (!FS.root) { log('warn', '请先选择授权文件夹', ''); return; }
+    S.running = true; S.busy = false;
+    S.invalid = 0; S.roundCorrected = false;
+    S.replyQueue.length = 0;
+    clearTimeout(S.correctionTimer); S.correctionTimer = null;
+    hidePending();
+    $('resultCard').classList.add('hidden');
+    updateUI();
+    try {
+      await ensureTab();
+      await resumeFromLastReply();
+    } catch (e) {
+      S.running = false;
+      updateUI();
+      setState('err', '继续运行失败：' + String(e && e.message ? e.message : e));
+      log('error', '继续运行失败', String(e && e.message ? e.message : e));
+    }
+  }
+
+  async function resumeFromLastReply() {
+    /* 优先用面板记下的最后一条回复；面板没收到过（如捕获漏了）就向页面代理要 */
+    var last = S.lastReply;
+    var text = last ? String(last.text || '') : '';
+    if (!text) {
+      try {
+        var r = await toTab({ type: 'YFA_LAST_REPLY' });
+        if (r && r.text) text = String(r.text);
+      } catch (e) {}
+    }
+    if (!text) {
+      S.running = false;
+      updateUI();
+      log('warn', '没有可重新解析的回复',
+        '插件没有记录到元宝的回复文本。等元宝回复后再点「继续运行」，或点「重新扫描回复」，或重新下发任务。');
+      setState('warn', '无历史回复 — 请先让元宝回复一次');
+      return;
+    }
+
+    /* 情况 1：上一条已经是合法动作 —— 按执行进度接着走，不重复执行 */
+    if (last && last.json && P.validateAction(last.json).ok) {
+      if (!last._handled) {
+        log('info', '继续运行：重新处理上一条合法动作', last.json.action || '');
+        await onReply(last);
+        return;
+      }
+      if (!last._obsSent && S.lastObs != null) {
+        log('info', '继续运行：上一动作已执行，补发 Observation',
+          String(S.lastObs).slice(0, 300));
+        setState('on', '补发 Observation · 等待元宝返回 JSON 动作');
+        await sendToYuanbao(P.buildObservation(true, S.lastObs, S.cfg.appendReminder));
+        return;
+      }
+      /* 动作已执行、Observation 已回传：重新扫描找回可能漏掉的回复，然后等待 */
+      try { await toTab({ type: 'YFA_RESCAN' }); } catch (e) {}
+      log('info', '继续运行：上一动作已处理完毕',
+        '已重新扫描回复。若元宝已输出下一个 JSON 会立即执行，否则继续等待（30 秒无回复会提醒）');
+      setState('on', '已恢复运行 · 等待元宝返回 JSON 动作');
+      armWatchdog();
+      return;
+    }
+
+    /* 情况 2：上一条没解析成功 —— 重新尝试解析（含 v1.6 转义抢救） */
+    var obj = P.extractJsonSalvage(text);
+    var v = obj ? P.validateAction(obj) : { ok: false, error: '无法解析出有效动作' };
+    if (v.ok) {
+      log('info', '继续运行：重新解析成功 → ' + v.action,
+        JSON.stringify(v.input || {}).slice(0, 400) + '\n原文：\n' + text.slice(0, 400));
+      /* 在 content 侧登记该动作：它稍后若自己捕获到同一条回复会被去重，
+         避免同一动作（尤其是 write_file）被执行两次 */
+      try { await toTab({ type: 'YFA_MARK_ACTION', json: obj }); } catch (e) {}
+      await onReply({
+        kind: 'reply', text: text, json: obj, at: Date.now(),
+        _id: 'yfa-resume-' + Date.now()
+      });
+      return;
+    }
+
+    /* 情况 3：仍解析失败 —— 让元宝重发 */
+    log('warn', '重新解析仍失败，发送纠错提示',
+      v.error + '\n原文：\n' + text.slice(0, 600));
+    setState('warn', '重新解析失败 — 已发送纠错提示，等待元宝重发');
+    await sendToYuanbao(P.buildCorrection(v.error));
   }
 
   /* ---------- 本地动作 ---------- */
@@ -410,7 +571,7 @@
           '）内容如下：\n<<<FILE>>>\n' + r.content + '\n<<<END>>>';
       }
       case 'write_file': {
-        if (S.cfg.confirmWrite) {
+        if (!S.cfg.autoWrite) {
           var ok = await askConfirm(input.path, input.content);
           if (!ok) return '用户跳过了本次写入，文件未改动。请不要重复同一写入；改用其他方案或输出 finish。';
         }
@@ -479,6 +640,7 @@
 
     $('start').addEventListener('click', start);
     $('stop').addEventListener('click', function () { stop(); });
+    $('resume').addEventListener('click', resumeLoop);
     $('saveConfig').addEventListener('click', function () { saveConfig(); });
     $('clearLog').addEventListener('click', function () { $('log').textContent = ''; });
 
