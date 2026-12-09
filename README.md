@@ -5,7 +5,7 @@
 ```
 你 → 插件侧边栏 → 网页版元宝
        ↑   ↓  JSON.action          （content script 代发 / 监听）
-       │   └→ 本地文件动作（read / write / list）
+       │   └→ 本地文件动作（list / read / write / delete / rename / move）
        └──── Observation ────────┘
 ```
 
@@ -32,7 +32,8 @@
    - `读取 notes/todo.md，把所有 "- [x]" 改成 "- [ ]"，写回并告诉我改了几处`
    - `列出根目录所有 .md 文件，找出包含 "TODO" 的文件并汇总`
 4. 点 **开始运行**。插件自动打开/激活元宝标签页、注入代理脚本、发送系统提示 + 任务。
-5. 默认每次 `write_file` 弹确认条，展示路径和内容预览，确认后才落盘；写前自动备份为 `xxx.yfa.bak`。
+5. 默认每次 `write_file` / `delete_file` / `rename` / `move` 都弹确认条，确认后才执行；写入和删除前自动备份为 `xxx.yfa.bak`。在「高级设置」里打开 **自动写入** 可免确认（备份仍保留）。
+6. 支持的动作：`list_files`、`read_file`（可带 `start_line` / `end_line`）、`write_file`（可带 `start_line` / `end_line` 做范围替换或插入）、`delete_file`（仅文件或空目录）、`rename`（同目录改名）、`move`（跨目录移动，复制+删除实现）、`finish`。
 
 ## 三、本次修复：为什么之前「只填充、不发送、不继续」
 

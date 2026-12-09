@@ -537,12 +537,11 @@
 
   /* ---------- 本地动作 ---------- */
 
-  function askConfirm(path, content) {
+  /* 通用确认卡片：返回 true 表示用户点了「继续」 */
+  function confirmCard(title, preview) {
     return new Promise(function (resolve) {
-      var bytes = new Blob([content]).size;
-      $('confirmTitle').textContent = '元宝请求写入：' + path + '（' + bytes + ' 字节）';
-      $('confirmPreview').textContent = content.slice(0, 3000) +
-        (content.length > 3000 ? '\n…（预览已截断）' : '');
+      $('confirmTitle').textContent = title;
+      $('confirmPreview').textContent = preview;
       $('confirmCard').classList.remove('hidden');
       var settled = false;
       function done(v) {
@@ -560,24 +559,92 @@
     });
   }
 
+  function askConfirm(path, content, rangeText) {
+    var bytes = new Blob([content]).size;
+    var title = '元宝请求写入：' + path + '（' + bytes + ' 字节' +
+      (rangeText ? '，' + rangeText : '') + '）';
+    return confirmCard(title, content.slice(0, 3000) +
+      (content.length > 3000 ? '\n…（预览已截断）' : ''));
+  }
+
   async function execute(action, input) {
     var perm = await FS.permission(false);
     if (perm !== 'granted') throw new Error('目录权限已失效，请点击「恢复授权」重新授权');
     switch (action) {
       case 'read_file': {
-        var r = await FS.read(input.path, S.cfg.maxReadKB * 1024);
-        return '文件 ' + r.path + '（' + r.size + ' 字节' +
+        var r = await FS.read(input.path, S.cfg.maxReadKB * 1024,
+          input.start_line, input.end_line);
+        var head = '文件 ' + r.path + '（' + r.size + ' 字节' +
           (r.truncated ? '，已截断到前 ' + S.cfg.maxReadKB + ' KB' : '') +
-          '）内容如下：\n<<<FILE>>>\n' + r.content + '\n<<<END>>>';
+          '，共 ' + r.totalLines + ' 行';
+        if (r.ranged) head += '，本次返回第 ' + r.startLine + '–' + r.endLine + ' 行';
+        head += '）内容如下：\n<<<FILE>>>\n';
+        var tail = '\n<<<END>>>';
+        if (r.ranged) {
+          tail += '\n（每行开头的「行号|」只是定位前缀，写文件时不要包含它。）';
+        }
+        return head + r.content + tail;
       }
       case 'write_file': {
+        var rangeText = input.start_line != null
+          ? (input.end_line != null
+            ? '替换第 ' + input.start_line + '–' + input.end_line + ' 行'
+            : '在第 ' + input.start_line + ' 行前插入')
+          : '';
         if (!S.cfg.autoWrite) {
-          var ok = await askConfirm(input.path, input.content);
+          var ok = await askConfirm(input.path, input.content, rangeText);
           if (!ok) return '用户跳过了本次写入，文件未改动。请不要重复同一写入；改用其他方案或输出 finish。';
         }
-        var w = await FS.write(input.path, input.content, { backup: S.cfg.backup });
-        return '写入成功：' + w.path + '（' + w.bytes + ' 字节）' +
+        var w = await FS.write(input.path, input.content, {
+          backup: S.cfg.backup,
+          startLine: input.start_line,
+          endLine: input.end_line
+        });
+        return '写入成功：' + w.path + '（' + w.bytes + ' 字节' +
+          (w.ranged ? '，' + rangeText : '') +
+          '，写入后共 ' + w.totalLines + ' 行）' +
           (w.backup ? '，原文件已备份为 ' + w.backup : '');
+      }
+      case 'delete_file': {
+        if (!S.cfg.autoWrite) {
+          var del = await confirmCard(
+            '元宝请求删除：' + input.path,
+            '这是不可逆操作。' +
+            (S.cfg.backup
+              ? '删除前会自动备份为同名 .yfa.bak，之后可在「高级设置」里用「还原备份」找回。'
+              : '当前「写入前自动备份」已关闭，删除后无法恢复。')
+          );
+          if (!del) return '用户取消了本次删除，文件未改动。请不要重复同一删除；改用其他方案或输出 finish。';
+        }
+        var d = await FS.remove(input.path, { backup: S.cfg.backup });
+        return '删除成功：' + d.path + '（' + d.kind + '）' +
+          (d.backup ? '，已备份为 ' + d.backup : '');
+      }
+      case 'rename':
+      case 'move': {
+        var p1 = String(input.path || '').replace(/\\/g, '/').split('/').filter(Boolean);
+        var p2 = String(input.new_path || '').replace(/\\/g, '/').split('/').filter(Boolean);
+        if (!p1.length || !p2.length) throw new Error('path / new_path 不能为空');
+        var target = input.new_path;
+        if (action === 'rename') {
+          var parent = p1.slice(0, -1).join('/');
+          if (p2.length === 1) {
+            target = (parent ? parent + '/' : '') + p2[0];
+          } else if (p2.slice(0, -1).join('/') !== parent) {
+            throw new Error('rename 只能改同目录下的名字；跨目录请改用 move');
+          }
+        }
+        if (!S.cfg.autoWrite) {
+          var okMv = await confirmCard(
+            '元宝请求' + (action === 'rename' ? '重命名' : '移动') + '：' + input.path,
+            (action === 'rename' ? '重命名为：' : '移动到：') + target +
+            '\n目标已存在时会拒绝覆盖（移动是「复制 + 删除」实现）。'
+          );
+          if (!okMv) return '用户取消了本次操作，文件未改动。';
+        }
+        var m = await FS.move(input.path, target);
+        return (action === 'rename' ? '重命名成功：' : '移动成功：') +
+          m.from + ' → ' + m.to + '（' + m.bytes + ' 字节）';
       }
       case 'list_files': {
         var items = await FS.list(input.path || '', 200);
