@@ -1,0 +1,46 @@
+{
+  "manifest_version": 3,
+  "name": "元宝本地文件智能体 ReAct Agent",
+  "version": "1.6.0",
+  "description": "以 ReAct 协议驱动网页版元宝，读写你主动授权的本地文件夹。",
+  "minimum_chrome_version": "114",
+  "permissions": [
+    "sidePanel",
+    "storage",
+    "tabs",
+    "scripting",
+    "activeTab",
+    "debugger"
+  ],
+  "host_permissions": [
+    "https://yuanbao.tencent.com/*",
+    "https://*.yuanbao.tencent.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "打开元宝文件智能体"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://yuanbao.tencent.com/*",
+        "https://*.yuanbao.tencent.com/*"
+      ],
+      "js": [
+        "lib/protocol.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": {
+    "16": "icons/16.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  }
+}

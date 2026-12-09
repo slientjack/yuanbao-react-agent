@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>元宝本地文件智能体</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="dot" id="statusDot"></span>
+      <div>
+        <h1>元宝文件智能体 <small>v1.6</small></h1>
+        <div class="sub">ReAct · 本地文件 · 人在回路</div>
+      </div>
+    </div>
+    <button id="openTab" class="icon-btn" title="在新标签页打开（长任务更稳定）">⧉</button>
+  </header>
+
+  <div id="bridgeState" class="state">未连接</div>
+
+  <main>
+    <section class="card">
+      <div class="card-title">① 授权目录</div>
+      <div class="row">
+        <button id="pick" class="primary">选择文件夹</button>
+        <button id="restore" class="ghost">恢复授权</button>
+        <button id="clearDir" class="ghost" title="清除已保存的目录句柄">清除</button>
+      </div>
+      <div class="hint" id="dirHint">未授权。插件只能访问你主动选择的目录，路径被限制在该目录内。</div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">② 下达任务</div>
+      <textarea id="task" rows="4" placeholder="例如：读取 notes/todo.md，把所有未完成的条目统一改成 [ ] 格式后写回，并告诉我改了几处"></textarea>
+      <div class="row">
+        <button id="start" class="primary">开始运行</button>
+        <button id="stop" class="danger" disabled>停止</button>
+        <span class="spacer"></span>
+        <span class="badge" id="stepBadge">步数 0</span>
+      </div>
+      <div class="hint" id="runHint">首次运行会自动打开并连接网页版元宝，请先确保已登录。</div>
+    </section>
+
+    <section id="pendingCard" class="card pending hidden">
+      <div class="card-title">⏳ 有一条消息没发出去</div>
+      <div class="hint">自动发送未生效。你可以直接在元宝页面手动点发送，插件会自动接管后续循环；或修好选择器后点「重试发送」。</div>
+      <pre id="pendingPreview"></pre>
+      <div class="row">
+        <button id="retrySend" class="primary">重试发送</button>
+        <button id="copyPending" class="ghost">复制内容</button>
+        <button id="dismissPending" class="ghost">忽略</button>
+      </div>
+    </section>
+
+    <section id="resultCard" class="card result hidden">
+      <div class="card-title">最终答案</div>
+      <div id="resultText" class="result-text"></div>
+    </section>
+
+    <section id="confirmCard" class="card confirm hidden">
+      <div class="card-title">⚠️ 写入确认</div>
+      <div id="confirmTitle" class="hint"></div>
+      <pre id="confirmPreview"></pre>
+      <div class="row">
+        <button id="confirmYes" class="primary">确认写入</button>
+        <button id="confirmNo" class="ghost">跳过本次</button>
+      </div>
+    </section>
+
+    <details class="card" id="settings">
+      <summary>高级设置 / 页面适配</summary>
+      <div class="pick-head">找不到输入框或发送键？优先点「一键适配」，不行再手动拾取：</div>
+      <div class="row">
+        <button id="autoAdapt" class="primary small">一键适配发送键</button>
+        <button class="pick-btn" data-field="输入框">拾取输入框</button>
+        <button class="pick-btn" data-field="发送按钮">拾取发送按钮</button>
+        <button class="pick-btn" data-field="回复节点">拾取回复节点</button>
+        <button id="cancelPick" class="ghost small">取消拾取</button>
+      </div>
+      <div class="hint" id="pickHint">v1.3 已内置元宝当前发送键 <code>div#yuanbao-send-btn</code>（靠 mousedown 提交状态）。点「一键适配」可把它写入下方并保存。</div>
+      <label>输入框选择器<input id="inputSelector" placeholder="留空自动探测，如 textarea#chat-input"></label>
+      <label>发送按钮选择器<input id="sendSelector" placeholder="留空自动探测，当前元宝填 #yuanbao-send-btn"></label>
+      <label>回复节点选择器<input id="replySelector" placeholder="留空自动探测，如 .assistant-message"></label>
+      <label>补充规则（追加到系统提示）<textarea id="extraPrompt" rows="3" placeholder="例如：只处理 .md 文件，不要创建子目录"></textarea></label>
+      <div class="grid2">
+        <label>最大步数<input id="maxSteps" type="number" min="1" max="100" value="20"></label>
+        <label>单文件读取上限 KB<input id="maxReadKB" type="number" min="16" max="2048" value="512"></label>
+      </div>
+      <label class="check"><input id="useEnter" type="checkbox" checked> 允许 Enter 键兜底发送</label>
+      <label class="check"><input id="cdpEnabled" type="checkbox" checked> 允许可信输入兜底（自动发送失败时启用；浏览器顶部会短暂出现调试提示条）</label>
+      <label class="check"><input id="ctrlEnter" type="checkbox"> 该站点用 Ctrl+Enter 发送（回车只换行）</label>
+      <label class="check"><input id="confirmWrite" type="checkbox" checked> 每次写入前要求我确认</label>
+      <label class="check"><input id="backup" type="checkbox" checked> 写入前自动备份为 .yfa.bak</label>
+      <label class="check"><input id="appendReminder" type="checkbox" checked> Observation 后附协议提醒</label>
+      <label class="check"><input id="debug" type="checkbox" checked> 输出调试日志（排错时很有用）</label>
+      <div class="row">
+        <button id="saveConfig" class="ghost">保存设置</button>
+        <button id="testDom" class="ghost">检测元宝页面</button>
+        <button id="rescan" class="ghost">重新扫描回复</button>
+      </div>
+      <div id="diag" class="diag hidden"></div>
+    </details>
+
+    <section class="card log-card">
+      <div class="row">
+        <div class="card-title">执行日志</div>
+        <span class="spacer"></span>
+        <button id="clearLog" class="ghost small">清空</button>
+      </div>
+      <div id="log" class="log"></div>
+    </section>
+  </main>
+
+  <script src="lib/protocol.js"></script>
+  <script src="lib/idb.js"></script>
+  <script src="lib/fs.js"></script>
+  <script src="sidepanel.js"></script>
+</body>
+</html>
